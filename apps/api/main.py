@@ -110,11 +110,24 @@ def create_account(body: AccountCreateIn):
 def refresh_account(body: AccountRefreshIn):
     """Update session cookies for an existing account without recreating it."""
     try:
-        auth = body.to_account_auth()
+        new_auth = body.to_account_auth()
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=redact_string(str(exc)))
+
+    # Preserve existing JSESSIONID if not supplied in the refresh request.
+    # Without this, sending only li_at would wipe the stored JSESSIONID,
+    # breaking all subsequent GraphQL (Voyager API) calls with CSRF failures
+    # because _build_graphql_headers() uses jsessionid as the csrf-token header.
+    if new_auth.jsessionid is None:
+        try:
+            existing = storage.get_account_auth(body.account_id)
+            from dataclasses import replace
+            new_auth = replace(new_auth, jsessionid=existing.jsessionid)
+        except KeyError:
+            pass  # account doesn't exist yet, will 404 below
+
     try:
-        storage.update_account_auth(body.account_id, auth)
+        storage.update_account_auth(body.account_id, new_auth)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=redact_string(str(e))) from e
     logger.info("Account refreshed: %s", redact_for_log({"account_id": body.account_id}))
