@@ -4,13 +4,18 @@ Reusable by the API and future CLI. Aligned to provider and storage stubs.
 """
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+
+import httpx
+
+from libs.core.models import SyncConfig
 from libs.core.storage import Storage
 from libs.providers.linkedin.provider import LinkedInProvider
 
-_DELAY_BETWEEN_PAGES_S = 1.5
+logger = logging.getLogger(__name__)
 
 
 def _normalize_sent_at(dt: datetime) -> datetime:
@@ -25,6 +30,7 @@ class SyncResult:
     messages_inserted: int
     messages_skipped_duplicate: int
     pages_fetched: int
+    rate_limited: bool = False
 
 
 def run_sync(
@@ -33,6 +39,7 @@ def run_sync(
     provider: LinkedInProvider,
     limit_per_thread: int = 50,
     max_pages_per_thread: int | None = 1,
+    config: SyncConfig | None = None,
 ) -> SyncResult:
     """Sync threads and messages from provider into storage.
 
@@ -42,59 +49,83 @@ def run_sync(
         provider: LinkedIn provider (list_threads, fetch_messages).
         limit_per_thread: Max messages per fetch_messages call.
         max_pages_per_thread: Max pages per thread (1 = MVP one page). None = exhaust cursor.
+        config: SyncConfig controlling delays and retry settings. Defaults to SyncConfig().
 
     Returns:
         SyncResult with counts. Duplicates are skipped and counted separately.
+        rate_limited=True if the sync was aborted due to a LinkedIn 429 response.
     """
+    if config is None:
+        config = SyncConfig()
+
     threads = provider.list_threads()
     synced_threads = 0
     messages_inserted = 0
     messages_skipped = 0
     pages_fetched = 0
-    for t in threads:
-        thread_id = storage.upsert_thread(
-            account_id=account_id,
-            platform_thread_id=t.platform_thread_id,
-            title=t.title,
-        )
-        pages_this_thread = 0
-        cursor = storage.get_cursor(account_id=account_id, thread_id=thread_id)
-        while True:
-            if max_pages_per_thread is not None and pages_this_thread >= max_pages_per_thread:
-                break
-            msgs, next_cursor = provider.fetch_messages(
+    rate_limited = False
+
+    for i, t in enumerate(threads):
+        # Add delay between threads (after the first) to avoid LinkedIn rate limits.
+        if i > 0:
+            time.sleep(config.delay_between_threads_s)
+
+        try:
+            thread_id = storage.upsert_thread(
+                account_id=account_id,
                 platform_thread_id=t.platform_thread_id,
-                cursor=cursor,
-                limit=limit_per_thread,
+                title=t.title,
             )
-            pages_fetched += 1
-            pages_this_thread += 1
-            for m in msgs:
-                inserted = storage.insert_message(
-                    account_id=account_id,
-                    thread_id=thread_id,
-                    platform_message_id=m.platform_message_id,
-                    direction=m.direction,
-                    sender=m.sender,
-                    text=m.text,
-                    sent_at=_normalize_sent_at(m.sent_at),
-                    raw=m.raw,
+            pages_this_thread = 0
+            cursor = storage.get_cursor(account_id=account_id, thread_id=thread_id)
+            while True:
+                if max_pages_per_thread is not None and pages_this_thread >= max_pages_per_thread:
+                    break
+                msgs, next_cursor = provider.fetch_messages(
+                    platform_thread_id=t.platform_thread_id,
+                    cursor=cursor,
+                    limit=limit_per_thread,
                 )
-                if inserted:
-                    messages_inserted += 1
-                else:
-                    messages_skipped += 1
-            storage.set_cursor(account_id=account_id, thread_id=thread_id, cursor=next_cursor)
-            if next_cursor is None:
+                pages_fetched += 1
+                pages_this_thread += 1
+                for m in msgs:
+                    inserted = storage.insert_message(
+                        account_id=account_id,
+                        thread_id=thread_id,
+                        platform_message_id=m.platform_message_id,
+                        direction=m.direction,
+                        sender=m.sender,
+                        text=m.text,
+                        sent_at=_normalize_sent_at(m.sent_at),
+                        raw=m.raw,
+                    )
+                    if inserted:
+                        messages_inserted += 1
+                    else:
+                        messages_skipped += 1
+                storage.set_cursor(account_id=account_id, thread_id=thread_id, cursor=next_cursor)
+                if next_cursor is None:
+                    break
+                cursor = next_cursor
+                time.sleep(config.delay_between_pages_s)
+            synced_threads += 1
+
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429:
+                rate_limited = True
+                logger.warning("Rate limited by LinkedIn, stopping sync")
                 break
-            cursor = next_cursor
-            time.sleep(_DELAY_BETWEEN_PAGES_S)
-        synced_threads += 1
+            elif exc.response.status_code == 401:
+                logger.error("LinkedIn session expired during sync")
+                raise PermissionError("LinkedIn session expired") from exc
+            raise
+
     return SyncResult(
         synced_threads=synced_threads,
         messages_inserted=messages_inserted,
         messages_skipped_duplicate=messages_skipped,
         pages_fetched=pages_fetched,
+        rate_limited=rate_limited,
     )
 
 

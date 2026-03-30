@@ -70,3 +70,12 @@ class Message:
     text: Optional[str]
     sent_at: datetime
     raw: Optional[dict[str, Any]] = None
+
+
+@dataclass
+class SyncConfig:
+    """Configuration for sync behavior."""
+    delay_between_threads_s: float = 2.0
+    delay_between_pages_s: float = 1.5
+    max_retries: int = 3
+    backoff_factor: float = 2.0
