@@ -365,7 +365,7 @@ class LinkedInProvider:
 
     def _get_client(self) -> httpx.Client:
         if self._client is None or self._client.is_closed:
-            proxy = self.proxy.url if self.proxy and self.proxy.url.strip() else None
+            proxy = self.proxy.url if (self.proxy and self.proxy.url and self.proxy.url.strip()) else None
             self._client = httpx.Client(proxy=proxy, timeout=_VOYAGER_TIMEOUT_S)
         return self._client
 

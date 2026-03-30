@@ -166,6 +166,7 @@ def sync_account(body: SyncIn):
             "messages_inserted": result.messages_inserted,
             "messages_skipped_duplicate": result.messages_skipped_duplicate,
             "pages_fetched": result.pages_fetched,
+            "rate_limited": result.rate_limited,
         }
     except PermissionError as exc:
         raise HTTPException(
